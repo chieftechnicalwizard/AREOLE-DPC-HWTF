@@ -93,7 +93,7 @@ public class MainActivity extends Activity {
                 .putString(DpcConfig.KEY_SERVER_URL, serverInput.getText().toString().trim())
                 .putString(DpcConfig.KEY_USERNAME, userInput.getText().toString().trim())
                 .apply();
-            DpcConfig.applyZeroRestrictionsAndLabel(this);
+            DpcConfig.clearAllRestrictionsAndLabel(this);
             runAsyncSync();
         }));
 
@@ -206,17 +206,22 @@ public class MainActivity extends Activity {
                 // Run on a worker thread: deprovisioning converts hidden bloat to
                 // user-0 uninstalls and waits for PackageInstaller sessions to
                 // settle before clearing Device Owner — too much work for UI thread.
+                final android.content.Context appCtx = getApplicationContext();
                 new Thread(() -> {
-                    final String out = DpcConfig.deprovisionKeepPersonal(getApplicationContext());
-                    mainHandler.post(() -> {
-                        deprovisionInFlight.set(false);
-                        if (deprovisionBtn != null) {
-                            deprovisionBtn.setEnabled(true);
-                            deprovisionBtn.setText("Deprovision & Remove Controller (Keep Personal)");
-                        }
-                        Toast.makeText(this, out, Toast.LENGTH_LONG).show();
-                        refreshStatus();
-                    });
+                    String out = "Deprovisioning failed unexpectedly";
+                    try {
+                        out = DpcConfig.deprovisionKeepPersonal(appCtx);
+                    } finally {
+                        final String finalOut = out;
+                        mainHandler.post(() -> {
+                            deprovisionInFlight.set(false);
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            refreshStatus();
+                            Toast.makeText(MainActivity.this, finalOut, Toast.LENGTH_LONG).show();
+                        });
+                    }
                 }, "areole-deprovision").start();
             })
             .setNegativeButton("Cancel", null)
@@ -224,11 +229,15 @@ public class MainActivity extends Activity {
     }
 
     private void runAsyncSync() {
+        final android.content.Context appCtx = getApplicationContext();
         new Thread(() -> {
-            String msg = DpcConfig.syncWithServer(getApplicationContext());
+            String msg = DpcConfig.syncWithServer(appCtx);
             mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
                 refreshStatus();
-                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
             });
         }).start();
     }
@@ -249,6 +258,13 @@ public class MainActivity extends Activity {
             "Server: " + srv + "\n" +
             "Last Sync: " + sync
         );
+        if (deprovisionBtn != null) {
+            boolean busy = deprovisionInFlight.get() || DpcConfig.isDeprovisioningInProgress();
+            deprovisionBtn.setEnabled(!busy);
+            deprovisionBtn.setText(busy
+                ? "Deprovisioning (waiting for uninstalls)..."
+                : "Deprovision & Remove Controller (Keep Personal)");
+        }
     }
 
     @Override
@@ -259,14 +275,25 @@ public class MainActivity extends Activity {
         // (never re-schedule after deliberate unenrollment).
         String role = DpcConfig.managementRole(this);
         if (!"UNPROVISIONED".equals(role) && !"NONE".equals(role)
+                && !DpcConfig.isWipeRequested()
                 && DpcConfig.prefs(this).getBoolean(DpcConfig.KEY_AUTO_RETIRE, false)) {
             AreoleSyncJobService.schedule(this);
         }
         if (poller == null || poller.isShutdown()) {
             poller = Executors.newSingleThreadScheduledExecutor();
+            final android.content.Context appCtx = getApplicationContext();
             poller.scheduleWithFixedDelay(() -> {
-                DpcConfig.syncWithServer(getApplicationContext());
-                mainHandler.post(this::refreshStatus);
+                String currentRole = DpcConfig.managementRole(appCtx);
+                if (!"UNPROVISIONED".equals(currentRole) && !"NONE".equals(currentRole)
+                        && !DpcConfig.isDeprovisioningInProgress()
+                        && !DpcConfig.isWipeRequested()) {
+                    DpcConfig.syncWithServer(appCtx);
+                }
+                mainHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        refreshStatus();
+                    }
+                });
             }, 2, 15, TimeUnit.SECONDS);
         }
     }

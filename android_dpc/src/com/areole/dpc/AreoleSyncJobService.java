@@ -57,7 +57,9 @@ public final class AreoleSyncJobService extends JobService {
                 workers.remove(jobId, Thread.currentThread());
                 jobFinished(params, false);
                 String role = DpcConfig.managementRole(getApplicationContext());
-                if ("UNPROVISIONED".equals(role) || "NONE".equals(role)) {
+                if ((DpcConfig.isWipeRequested()
+                        || "UNPROVISIONED".equals(role) || "NONE".equals(role))
+                        && ACTIVE_JOB_THREADS.isEmpty()) {
                     cancel(getApplicationContext());
                 }
             }
@@ -77,8 +79,8 @@ public final class AreoleSyncJobService extends JobService {
             t.interrupt();
         }
         // Do not ask JobScheduler to reschedule after deliberate unenrollment
-        // (or while unenrollment is already completing locally).
-        if (DpcConfig.isDeprovisioningInProgress()) {
+        // (or while unenrollment / work-profile wipe is already completing locally).
+        if (DpcConfig.isDeprovisioningInProgress() || DpcConfig.isWipeRequested()) {
             return false;
         }
         String role = DpcConfig.managementRole(getApplicationContext());
@@ -116,15 +118,17 @@ public final class AreoleSyncJobService extends JobService {
             if (js == null) return;
             if (js.getPendingJob(JOB_ID_ONESHOT) != null) return;
             ComponentName cn = new ComponentName(ctx, AreoleSyncJobService.class);
-            JobInfo.Builder b = new JobInfo.Builder(JOB_ID_ONESHOT, cn)
-                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
+            int rc = JobScheduler.RESULT_FAILURE;
             if (Build.VERSION.SDK_INT >= 31) {
                 try {
-                    b.setExpedited(true);
+                    JobInfo expedited = new JobInfo.Builder(JOB_ID_ONESHOT, cn)
+                            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                            .setExpedited(true)
+                            .build();
+                    rc = js.schedule(expedited);
                 } catch (Throwable ignored) {}
             }
-            int rc = js.schedule(b.build());
-            if (rc != JobScheduler.RESULT_SUCCESS && Build.VERSION.SDK_INT >= 31) {
+            if (rc != JobScheduler.RESULT_SUCCESS) {
                 JobInfo fallback = new JobInfo.Builder(JOB_ID_ONESHOT, cn)
                         .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                         .build();

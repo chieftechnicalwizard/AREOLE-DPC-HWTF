@@ -192,13 +192,21 @@ public final class DpcConfig {
     private static final long THINGINO_COMMIT_COOLDOWN_MS = 90_000L;
     private static volatile long lastThinginoCommitMs = 0L;
     private static final String TAG = "AreoleDPC";
-    // Dedicated lock for deprovisioning — intentionally separate from DpcConfig.class
-    // so an in-flight Thingino download (runThinginoInstallNow) cannot block unenrollment.
+    // Dedicated locks — separate from DpcConfig.class (used by ensureDeviceId)
+    // so downloads, syncs, and deprovisioning never block MainActivity UI or race.
+    // Strict lock ordering: SYNC_LOCK -> DEPROVISION_LOCK (THINGINO_LOCK independent).
+    private static final Object THINGINO_LOCK = new Object();
+    private static final Object SYNC_LOCK = new Object();
     private static final Object DEPROVISION_LOCK = new Object();
     private static final AtomicBoolean DEPROVISIONING = new AtomicBoolean(false);
+    private static final AtomicBoolean WIPE_REQUESTED = new AtomicBoolean(false);
 
     public static boolean isDeprovisioningInProgress() {
         return DEPROVISIONING.get();
+    }
+
+    public static boolean isWipeRequested() {
+        return WIPE_REQUESTED.get();
     }
 
     /** Critical OS packages that must never be hidden via setPackagesHidden(..., true). */
@@ -302,7 +310,13 @@ public final class DpcConfig {
      * Invoked exclusively by ThinginoInstallJobService; synchronized with a post-commit
      * cooldown so asynchronous PackageInstaller commits never trigger duplicate downloads.
      */
-    static synchronized String runThinginoInstallNow(Context ctx) {
+    static String runThinginoInstallNow(Context ctx) {
+        synchronized (THINGINO_LOCK) {
+            return runThinginoInstallLocked(ctx);
+        }
+    }
+
+    private static String runThinginoInstallLocked(Context ctx) {
         if (ctx.getPackageManager().getLaunchIntentForPackage("com.thingino.app") != null) {
             return "Thingino already installed";
         }
@@ -555,6 +569,17 @@ public final class DpcConfig {
      * system partitions or breaking future OTA system updates.
      */
     public static int setPackagesHidden(Context ctx, List<String> pkgs, boolean hide) {
+        if (hide && DEPROVISIONING.get()) return 0;
+        if (hide) {
+            synchronized (DEPROVISION_LOCK) {
+                if (DEPROVISIONING.get()) return 0;
+                return setPackagesHiddenUnchecked(ctx, pkgs, true);
+            }
+        }
+        return setPackagesHiddenUnchecked(ctx, pkgs, false);
+    }
+
+    private static int setPackagesHiddenUnchecked(Context ctx, List<String> pkgs, boolean hide) {
         DevicePolicyManager dpm = (DevicePolicyManager) ctx.getSystemService(Context.DEVICE_POLICY_SERVICE);
         if (dpm == null || pkgs == null) return 0;
         String role = managementRole(ctx);
@@ -682,6 +707,9 @@ public final class DpcConfig {
     }
 
     private static PersistUninstallResult persistHiddenAsUninstalled(Context ctx, DevicePolicyManager dpm, ComponentName admin) {
+        // Clear any stale interrupt flag delivered before DEPROVISIONING was set so
+        // settled.await() cannot abort immediately at 0 ms before commits finish.
+        Thread.interrupted();
         Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         PackageManager pm = appCtx.getPackageManager();
         PackageInstaller installer = pm.getPackageInstaller();
@@ -861,12 +889,17 @@ public final class DpcConfig {
                         msg.append("; ").append(res.timedOut).append(" uninstall callbacks timed out");
                     }
                     msg.append("; personal data intact).");
-                    return msg.toString();
+                    String summary = msg.toString();
+                    prefs(appCtx).edit().putString(KEY_LAST_SYNC, summary).commit();
+                    return summary;
                 }
                 if ("WORK_PROFILE".equals(role) || "COPE_WORK_PROFILE".equals(role)) {
                     try {
                         dpm.wipeData(0);
-                        return "Work Profile wipe initiated (Personal profile kept intact).";
+                        WIPE_REQUESTED.set(true);
+                        String summary = "Work Profile wipe initiated (Personal profile kept intact).";
+                        prefs(appCtx).edit().putString(KEY_LAST_SYNC, summary).commit();
+                        return summary;
                     } catch (Throwable t) {
                         return "Work Profile wipe failed: " + t.getMessage();
                     }
@@ -875,12 +908,12 @@ public final class DpcConfig {
             } finally {
                 DEPROVISIONING.set(false);
                 // Only cancel AreoleSyncJobService directly for external callers (e.g.,
-                // MainActivity) once unprovisioned. When running inside AreoleSyncJobService's
-                // own worker thread, the JobService calls jobFinished() first and cancels
-                // itself afterwards so JobScheduler never fires onStopJob() -> interrupt()
-                // before syncWithServer() commits KEY_LAST_SYNC.
+                // MainActivity) once unprovisioned or profile wipe was requested. When
+                // running inside AreoleSyncJobService's own worker thread, the JobService
+                // calls jobFinished() first and cancels itself afterwards so JobScheduler
+                // never fires onStopJob() -> interrupt() before commit() finishes.
                 String postRole = managementRole(appCtx);
-                if (("UNPROVISIONED".equals(postRole) || "NONE".equals(postRole))
+                if ((WIPE_REQUESTED.get() || "UNPROVISIONED".equals(postRole) || "NONE".equals(postRole))
                         && !AreoleSyncJobService.isRunningOnSyncJobThread()) {
                     AreoleSyncJobService.cancel(appCtx);
                 }
@@ -889,90 +922,116 @@ public final class DpcConfig {
     }
 
     public static String syncWithServer(Context ctx) {
-        String serverUrl = prefs(ctx).getString(KEY_SERVER_URL, "");
-        if (serverUrl == null || serverUrl.isEmpty()) {
-            return "Offline / no server URL configured";
-        }
-        String base = serverUrl.endsWith("/") ? serverUrl.substring(0, serverUrl.length() - 1) : serverUrl;
-        String devId = ensureDeviceId(ctx);
-        HttpURLConnection conn = null;
-        try {
-            JSONObject payload = new JSONObject();
-            payload.put("device_id", devId);
-            payload.put("token", prefs(ctx).getString(KEY_TOKEN, ""));
-            payload.put("username", prefs(ctx).getString(KEY_USERNAME, "Owner"));
-            payload.put("model", Build.MANUFACTURER + " " + Build.MODEL);
-            payload.put("android_version", Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")");
-            payload.put("role", managementRole(ctx));
-            payload.put("user_hash", Process.myUserHandle().hashCode());
-            payload.put("hidden_count", prefs(ctx).getInt(KEY_HIDDEN_COUNT, 0));
-            payload.put("installed_apps", collectAppInventory(ctx));
-
-            conn = (HttpURLConnection) new URL(base + "/api/device/checkin").openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(6000);
-            conn.setReadTimeout(6000);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json");
-            byte[] out = payload.toString().getBytes(StandardCharsets.UTF_8);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(out);
+        Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        synchronized (SYNC_LOCK) {
+            String role = managementRole(appCtx);
+            if (DEPROVISIONING.get() || WIPE_REQUESTED.get()
+                    || "UNPROVISIONED".equals(role) || "NONE".equals(role)) {
+                return prefs(appCtx).getString(KEY_LAST_SYNC, "Device is unprovisioned");
             }
-            int code = conn.getResponseCode();
-            StringBuilder sb = new StringBuilder();
-            InputStream stream = code < 400 ? conn.getInputStream() : conn.getErrorStream();
-            if (stream != null) {
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) sb.append(line);
+            String serverUrl = prefs(appCtx).getString(KEY_SERVER_URL, "");
+            if (serverUrl == null || serverUrl.isEmpty()) {
+                return "Offline / no server URL configured";
+            }
+            String base = serverUrl.endsWith("/") ? serverUrl.substring(0, serverUrl.length() - 1) : serverUrl;
+            String devId = ensureDeviceId(appCtx);
+            HttpURLConnection conn = null;
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("device_id", devId);
+                payload.put("token", prefs(appCtx).getString(KEY_TOKEN, ""));
+                payload.put("username", prefs(appCtx).getString(KEY_USERNAME, "Owner"));
+                payload.put("model", Build.MANUFACTURER + " " + Build.MODEL);
+                payload.put("android_version", Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")");
+                payload.put("role", role);
+                payload.put("user_hash", Process.myUserHandle().hashCode());
+                payload.put("hidden_count", prefs(appCtx).getInt(KEY_HIDDEN_COUNT, 0));
+                payload.put("installed_apps", collectAppInventory(appCtx));
+
+                conn = (HttpURLConnection) new URL(base + "/api/device/checkin").openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(6000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                byte[] out = payload.toString().getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(out);
                 }
-            }
-            if (code >= 400) return "HTTP " + code;
-
-            JSONObject resp = new JSONObject(sb.toString());
-            JSONArray cmds = resp.optJSONArray("commands");
-            String actionNote = "Synced";
-            if (cmds != null) {
-                for (int i = 0; i < cmds.length(); i++) {
-                    JSONObject c = cmds.optJSONObject(i);
-                    if (c == null) continue;
-                    String action = c.optString("action", "");
-                    JSONObject cp = c.optJSONObject("payload");
-                    if ("DEPROVISION_KEEP_PERSONAL".equals(action)) {
-                        actionNote = deprovisionKeepPersonal(ctx);
-                        break; // Stop processing queued commands once unenrollment runs.
-                    } else if ("STRIP_BLOATWARE".equals(action)) {
-                        int n = stripMotoBloatware(ctx, null);
-                        actionNote = "Hid " + n + " bloat packages";
-                    } else if ("HIDE_PACKAGES".equals(action) || "UNHIDE_PACKAGES".equals(action)) {
-                        boolean hide = "HIDE_PACKAGES".equals(action);
-                        List<String> list = new ArrayList<>();
-                        JSONArray arr = cp != null ? cp.optJSONArray("packages") : null;
-                        if (arr != null) {
-                            for (int j = 0; j < arr.length(); j++) list.add(arr.optString(j));
-                        }
-                        int n = setPackagesHidden(ctx, list, hide);
-                        actionNote = (hide ? "Hid " : "Unhid ") + n + " packages";
-                    } else if ("CLEAR_RESTRICTIONS".equals(action)) {
-                        applyZeroRestrictionsAndLabel(ctx);
-                        actionNote = "Cleared restrictions";
-                    } else if ("MUTE_NOTIFICATIONS".equals(action)) {
-                        int m = muteNotificationsByDefault(ctx);
-                        actionNote = "Muted notifications for " + m + " apps";
-                    } else if ("INSTALL_THINGINO".equals(action)) {
-                        ThinginoInstallJobService.schedule(ctx.getApplicationContext());
-                        actionNote = "Scheduled Thingino v0.6.0 install job";
-                    } else if ("APPLY_DISPLAY_DEFAULTS".equals(action)) {
-                        actionNote = applyDisplayDefaults(ctx);
+                int code = conn.getResponseCode();
+                StringBuilder sb = new StringBuilder();
+                InputStream stream = code < 400 ? conn.getInputStream() : conn.getErrorStream();
+                if (stream != null) {
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
                     }
                 }
+                if (code >= 400) return "HTTP " + code;
+
+                JSONObject resp = new JSONObject(sb.toString());
+                JSONArray cmds = resp.optJSONArray("commands");
+                String actionNote = "Synced";
+                boolean ranDeprovision = false;
+                if (cmds != null) {
+                    for (int i = 0; i < cmds.length(); i++) {
+                        if (DEPROVISIONING.get() || WIPE_REQUESTED.get()) {
+                            break;
+                        }
+                        String liveRole = managementRole(appCtx);
+                        if ("UNPROVISIONED".equals(liveRole) || "NONE".equals(liveRole)) {
+                            break;
+                        }
+                        JSONObject c = cmds.optJSONObject(i);
+                        if (c == null) continue;
+                        String action = c.optString("action", "");
+                        JSONObject cp = c.optJSONObject("payload");
+                        if ("DEPROVISION_KEEP_PERSONAL".equals(action)) {
+                            actionNote = deprovisionKeepPersonal(appCtx);
+                            ranDeprovision = true;
+                            break; // Stop processing queued commands once unenrollment runs.
+                        } else if ("STRIP_BLOATWARE".equals(action)) {
+                            int n = stripMotoBloatware(appCtx, null);
+                            actionNote = "Hid " + n + " bloat packages";
+                        } else if ("HIDE_PACKAGES".equals(action) || "UNHIDE_PACKAGES".equals(action)) {
+                            boolean hide = "HIDE_PACKAGES".equals(action);
+                            List<String> list = new ArrayList<>();
+                            JSONArray arr = cp != null ? cp.optJSONArray("packages") : null;
+                            if (arr != null) {
+                                for (int j = 0; j < arr.length(); j++) list.add(arr.optString(j));
+                            }
+                            int n = setPackagesHidden(appCtx, list, hide);
+                            actionNote = (hide ? "Hid " : "Unhid ") + n + " packages";
+                        } else if ("CLEAR_RESTRICTIONS".equals(action)) {
+                            clearAllRestrictionsAndLabel(appCtx);
+                            actionNote = "Cleared restrictions";
+                        } else if ("MUTE_NOTIFICATIONS".equals(action)) {
+                            int m = muteNotificationsByDefault(appCtx);
+                            actionNote = "Muted notifications for " + m + " apps";
+                        } else if ("INSTALL_THINGINO".equals(action)) {
+                            ThinginoInstallJobService.schedule(appCtx);
+                            actionNote = "Scheduled Thingino v0.6.0 install job";
+                        } else if ("APPLY_DISPLAY_DEFAULTS".equals(action)) {
+                            actionNote = applyDisplayDefaults(appCtx);
+                        }
+                    }
+                }
+                // Guard against an in-flight HTTP check-in overwriting the deprovision
+                // summary committed concurrently by MainActivity on another thread.
+                String postRole = managementRole(appCtx);
+                boolean stillManaged = !DEPROVISIONING.get() && !WIPE_REQUESTED.get()
+                        && !"UNPROVISIONED".equals(postRole) && !"NONE".equals(postRole);
+                if (stillManaged) {
+                    prefs(appCtx).edit().putString(KEY_LAST_SYNC, actionNote).commit();
+                } else if (!ranDeprovision) {
+                    return prefs(appCtx).getString(KEY_LAST_SYNC, actionNote);
+                }
+                return actionNote;
+            } catch (Throwable t) {
+                return "Sync error: " + t.getMessage();
+            } finally {
+                if (conn != null) conn.disconnect();
             }
-            prefs(ctx).edit().putString(KEY_LAST_SYNC, actionNote).commit();
-            return actionNote;
-        } catch (Throwable t) {
-            return "Sync error: " + t.getMessage();
-        } finally {
-            if (conn != null) conn.disconnect();
         }
     }
 }

@@ -84,16 +84,21 @@ public final class ThinginoInstallJobService extends JobService {
                 return;
             }
             ComponentName cn = new ComponentName(ctx, ThinginoInstallJobService.class);
-            JobInfo.Builder b = new JobInfo.Builder(JOB_ID, cn)
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPersisted(true);
+            // Note: Android 12+ (API 31+) throws IllegalArgumentException if
+            // setExpedited(true) and setPersisted(true) are combined on one JobInfo.
+            // Try expedited (non-persisted) first on API 31+, then fall back to a
+            // persisted non-expedited job if expedited quota is exhausted or refused.
+            int rc = JobScheduler.RESULT_FAILURE;
             if (Build.VERSION.SDK_INT >= 31) {
                 try {
-                    b.setExpedited(true);
+                    JobInfo expedited = new JobInfo.Builder(JOB_ID, cn)
+                        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                        .setExpedited(true)
+                        .build();
+                    rc = js.schedule(expedited);
                 } catch (Throwable ignored) {}
             }
-            int rc = js.schedule(b.build());
-            if (rc != JobScheduler.RESULT_SUCCESS && Build.VERSION.SDK_INT >= 31) {
+            if (rc != JobScheduler.RESULT_SUCCESS) {
                 JobInfo fallback = new JobInfo.Builder(JOB_ID, cn)
                     .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                     .setPersisted(true)
