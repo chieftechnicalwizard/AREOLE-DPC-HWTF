@@ -20,6 +20,7 @@ import android.widget.Toast;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * MainActivity — On-Device Owner Console & Non-Destructive Unenrollment UI
@@ -35,6 +36,8 @@ public class MainActivity extends Activity {
     private TextView statusView;
     private EditText serverInput;
     private EditText userInput;
+    private Button deprovisionBtn;
+    private final AtomicBoolean deprovisionInFlight = new AtomicBoolean(false);
     private ScheduledExecutorService poller;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
@@ -159,7 +162,8 @@ public class MainActivity extends Activity {
         }));
 
         // Calls clearDeviceOwnerApp() on Device Owner or wipeData(0) inside Work Profile only
-        root.addView(makeBtn("Deprovision & Remove Controller (Keep Personal)", "#DC2626", v -> confirmDeprovision()));
+        deprovisionBtn = makeBtn("Deprovision & Remove Controller (Keep Personal)", "#DC2626", v -> confirmDeprovision());
+        root.addView(deprovisionBtn);
 
         setContentView(scroll);
         refreshStatus();
@@ -180,6 +184,10 @@ public class MainActivity extends Activity {
     }
 
     private void confirmDeprovision() {
+        if (deprovisionInFlight.get() || DpcConfig.isDeprovisioningInProgress()) {
+            Toast.makeText(this, "Deprovisioning already in progress...", Toast.LENGTH_SHORT).show();
+            return;
+        }
         String role = DpcConfig.managementRole(this);
         String msg = "WORK_PROFILE".equals(role) || "COPE_WORK_PROFILE".equals(role)
             ? "Deletes this Work Profile only. Personal profile and files remain untouched."
@@ -188,13 +196,24 @@ public class MainActivity extends Activity {
             .setTitle("Deprovision Device?")
             .setMessage(msg)
             .setPositiveButton("Deprovision", (d, w) -> {
-                // Run on a worker thread: deprovisioning now converts hidden
-                // bloat to user-0 uninstalls and waits (up to a few seconds)
-                // for the PackageInstaller sessions to settle before clearing
-                // Device Owner — too much work for the main thread.
+                if (!deprovisionInFlight.compareAndSet(false, true)) {
+                    return;
+                }
+                if (deprovisionBtn != null) {
+                    deprovisionBtn.setEnabled(false);
+                    deprovisionBtn.setText("Deprovisioning (waiting for uninstalls)...");
+                }
+                // Run on a worker thread: deprovisioning converts hidden bloat to
+                // user-0 uninstalls and waits for PackageInstaller sessions to
+                // settle before clearing Device Owner — too much work for UI thread.
                 new Thread(() -> {
                     final String out = DpcConfig.deprovisionKeepPersonal(getApplicationContext());
                     mainHandler.post(() -> {
+                        deprovisionInFlight.set(false);
+                        if (deprovisionBtn != null) {
+                            deprovisionBtn.setEnabled(true);
+                            deprovisionBtn.setText("Deprovision & Remove Controller (Keep Personal)");
+                        }
                         Toast.makeText(this, out, Toast.LENGTH_LONG).show();
                         refreshStatus();
                     });
@@ -236,10 +255,11 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshStatus();
-        // Second chance for auto-retire background sync: if scheduling was skipped
-        // or failed during provisioning-complete (AreoleSyncJobService.schedule is
-        // failure-tolerant), re-assert it whenever the user opens the app.
-        if (DpcConfig.prefs(this).getBoolean(DpcConfig.KEY_AUTO_RETIRE, false)) {
+        // Second chance for auto-retire background sync: only while still managed
+        // (never re-schedule after deliberate unenrollment).
+        String role = DpcConfig.managementRole(this);
+        if (!"UNPROVISIONED".equals(role) && !"NONE".equals(role)
+                && DpcConfig.prefs(this).getBoolean(DpcConfig.KEY_AUTO_RETIRE, false)) {
             AreoleSyncJobService.schedule(this);
         }
         if (poller == null || poller.isShutdown()) {

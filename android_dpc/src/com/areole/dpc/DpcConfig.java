@@ -19,6 +19,7 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.os.UserManager;
 import android.provider.Settings;
+import android.util.Log;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -36,6 +37,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -189,6 +191,15 @@ public final class DpcConfig {
     private static final long THINGINO_MAX_BYTES = 64L * 1024L * 1024L;
     private static final long THINGINO_COMMIT_COOLDOWN_MS = 90_000L;
     private static volatile long lastThinginoCommitMs = 0L;
+    private static final String TAG = "AreoleDPC";
+    // Dedicated lock for deprovisioning — intentionally separate from DpcConfig.class
+    // so an in-flight Thingino download (runThinginoInstallNow) cannot block unenrollment.
+    private static final Object DEPROVISION_LOCK = new Object();
+    private static final AtomicBoolean DEPROVISIONING = new AtomicBoolean(false);
+
+    public static boolean isDeprovisioningInProgress() {
+        return DEPROVISIONING.get();
+    }
 
     /** Critical OS packages that must never be hidden via setPackagesHidden(..., true). */
     public static final Set<String> CORE_HIDE_EXEMPT = new HashSet<>(Arrays.asList(
@@ -388,10 +399,11 @@ public final class DpcConfig {
     }
 
     /**
-     * Actively clears restrictive UserManager flags so USB debugging, sideloading,
-     * account edits, Wi-Fi, Bluetooth, and factory reset stay open to the owner.
+     * Actively clears restrictive UserManager flags, user-control locks, and any
+     * system update policy without touching runtime notification permissions.
+     * Safe for BOOT_COMPLETED and deprovisioning (never re-mutes personal apps).
      */
-    public static void applyZeroRestrictionsAndLabel(Context ctx) {
+    public static void clearAllRestrictionsAndLabel(Context ctx) {
         DevicePolicyManager dpm = (DevicePolicyManager) ctx.getSystemService(Context.DEVICE_POLICY_SERVICE);
         if (dpm == null) return;
         ComponentName admin = adminComponent(ctx);
@@ -439,12 +451,19 @@ public final class DpcConfig {
                 dpm.setUserControlDisabledPackages(admin, Collections.emptyList());
             } catch (Throwable ignored) {}
         }
-        if ("DEVICE_OWNER".equals(role)) {
+        if ("DEVICE_OWNER".equals(role) || "COPE_WORK_PROFILE".equals(role)) {
             try {
                 dpm.setSystemUpdatePolicy(admin, null);
             } catch (Throwable ignored) {}
         }
+    }
 
+    /**
+     * Clears all restrictive UserManager/DPM flags and, when enabled in prefs,
+     * applies the initial Android 13+ non-core notification mute.
+     */
+    public static void applyZeroRestrictionsAndLabel(Context ctx) {
+        clearAllRestrictionsAndLabel(ctx);
         if (prefs(ctx).getBoolean(KEY_NOTIF_OFF, false)) {
             muteNotificationsByDefault(ctx);
         }
@@ -663,7 +682,8 @@ public final class DpcConfig {
     }
 
     private static PersistUninstallResult persistHiddenAsUninstalled(Context ctx, DevicePolicyManager dpm, ComponentName admin) {
-        PackageManager pm = ctx.getPackageManager();
+        Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        PackageManager pm = appCtx.getPackageManager();
         PackageInstaller installer = pm.getPackageInstaller();
 
         // Targets: ONLY the packages THIS admin currently has hidden — found by
@@ -690,38 +710,48 @@ public final class DpcConfig {
         // Real PendingIntent (NOT null): AOSP's uninstall() overload requires a
         // non-null statusReceiver on some Android builds/OEM skins — passing null
         // throws NPE there, which would silently skip the whole conversion. Each
-        // session reports completion via the package-scoped action below, and we
-        // wait until sessions settle BEFORE clearDeviceOwnerApp() revokes our
-        // Device Owner silent-uninstall right.
+        // session carries a per-run random token so API 26-32 external broadcasts
+        // or delayed callbacks from an earlier run cannot spoof or cross-talk
+        // with this CountDownLatch.
+        final String runToken = UUID.randomUUID().toString();
         final CountDownLatch settled = new CountDownLatch(targets.size());
         final AtomicInteger succeeded = new AtomicInteger(0);
         final AtomicInteger rejected = new AtomicInteger(0);
         final BroadcastReceiver reporter = new BroadcastReceiver() {
             @Override
             public void onReceive(Context c, Intent i) {
-                int status = i != null
-                    ? i.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
-                    : PackageInstaller.STATUS_FAILURE;
+                if (i == null || !runToken.equals(i.getStringExtra("run_token"))) {
+                    return;
+                }
+                int status = i.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
                 if (status == PackageInstaller.STATUS_SUCCESS) {
                     succeeded.incrementAndGet();
                 } else {
+                    String failedPkg = i.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME);
+                    String detail = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+                    Log.w(TAG, "User-0 uninstall did not succeed for " + failedPkg
+                        + " (status=" + status + ", msg=" + detail + ")");
                     rejected.incrementAndGet();
                 }
                 settled.countDown();
             }
         };
         final IntentFilter reportFilter = new IntentFilter("com.areole.dpc.UNINSTALL_COMPLETE");
+        boolean registered = false;
         try {
             if (Build.VERSION.SDK_INT >= 33) {
-                ctx.registerReceiver(reporter, reportFilter, Context.RECEIVER_NOT_EXPORTED);
+                appCtx.registerReceiver(reporter, reportFilter, Context.RECEIVER_NOT_EXPORTED);
             } else {
-                ctx.registerReceiver(reporter, reportFilter);
+                appCtx.registerReceiver(reporter, reportFilter);
             }
-        } catch (Throwable ignored) {}
+            registered = true;
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to register uninstall status receiver: " + t.getMessage());
+        }
 
         int committed = 0;
         for (String pkg : targets) {
-            if (pkg == null || pkg.equals(ctx.getPackageName())) {
+            if (pkg == null || pkg.equals(appCtx.getPackageName())) {
                 settled.countDown();
                 continue;
             }
@@ -741,38 +771,50 @@ public final class DpcConfig {
                 // Android delivers explicit-component broadcasts only to the
                 // manifest component — the latch would never count down and
                 // deprovision would always burn the full wait timeout.
-                // .setPackage() scopes the action to this app so no other app
-                // can spoof completion callbacks.
+                // .setPackage() scopes the action to this app (and satisfies
+                // Android 14+ explicitness requirements for FLAG_MUTABLE) while
+                // run_token authenticates callbacks on API 26-32 as well.
                 Intent intent = new Intent("com.areole.dpc.UNINSTALL_COMPLETE")
-                    .setPackage(ctx.getPackageName());
+                    .setPackage(appCtx.getPackageName())
+                    .putExtra("run_token", runToken);
                 // FLAG_MUTABLE (not IMMUTABLE): PackageInstaller appends the
                 // status extras via a fill-in intent, which immutable
-                // PendingIntents reject.
-                int flags = PendingIntent.FLAG_UPDATE_CURRENT
+                // PendingIntents reject. FLAG_CANCEL_CURRENT prevents stale reuse.
+                int flags = PendingIntent.FLAG_CANCEL_CURRENT
                     | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
-                PendingIntent result = PendingIntent.getBroadcast(ctx, 4300 + committed, intent, flags);
+                PendingIntent result = PendingIntent.getBroadcast(appCtx, 4300 + committed, intent, flags);
                 installer.uninstall(pkg, result.getIntentSender()); // device owner: silent uninstall for user 0
                 committed++;
                 fired = true;
-            } catch (Throwable ignored) {}
+            } catch (Throwable t) {
+                Log.w(TAG, "PackageInstaller.uninstall failed for " + pkg + ": " + t.getMessage());
+            }
             if (!fired) {
                 rejected.incrementAndGet();
                 settled.countDown(); // no session will report for this one
             }
         }
         try {
-            // Scale wait budget to package count (15s floor, 45s cap) so slower
-            // SoCs with 40+ hidden bloat packages finish PackageInstaller commits
-            // BEFORE clearDeviceOwnerApp() revokes silent-uninstall authority.
-            // Returns immediately once all sessions settle.
-            long timeoutSec = Math.max(15L, Math.min(45L, targets.size() * 2L));
-            settled.await(timeoutSec, TimeUnit.SECONDS);
+            if (registered) {
+                // Scale wait budget to package count (15s floor, 45s cap) so slower
+                // SoCs with 40+ hidden bloat packages finish PackageInstaller commits
+                // BEFORE clearDeviceOwnerApp() revokes silent-uninstall authority.
+                // Returns immediately once all sessions settle.
+                long timeoutSec = Math.max(15L, Math.min(45L, targets.size() * 2L));
+                settled.await(timeoutSec, TimeUnit.SECONDS);
+            } else if (committed > 0) {
+                // Receiver registration failed; wait briefly rather than burning the full
+                // 15-45s timeout on a latch that cannot receive broadcasts.
+                Thread.sleep(Math.min(5000L, committed * 150L));
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
-            try {
-                ctx.unregisterReceiver(reporter);
-            } catch (Throwable ignored) {}
+            if (registered) {
+                try {
+                    appCtx.unregisterReceiver(reporter);
+                } catch (Throwable ignored) {}
+            }
         }
         int remaining = (int) Math.max(0L, settled.getCount());
         return new PersistUninstallResult(succeeded.get(), rejected.get(), remaining);
@@ -780,49 +822,69 @@ public final class DpcConfig {
 
     /**
      * Clean, non-destructive unenrollment:
-     *   - Under DEVICE_OWNER: first converts hidden bloat into permanent user-0
-     *     uninstalls (so the debloat survives the management removal), then clears
-     *     Device Owner while keeping all user files, apps, accounts, and settings.
+     *   - Serialized by DEPROVISION_LOCK so overlapping triggers (double-tap,
+     *     MainActivity poller, AreoleSyncJobService) can never clear Device Owner
+     *     while another thread's PackageInstaller uninstalls are still settling.
+     *   - Under DEVICE_OWNER: clears restrictions (without re-muting personal app
+     *     notifications), converts hidden bloat into permanent user-0 uninstalls,
+     *     then clears Device Owner while keeping user files, accounts, and settings.
      *   - Under WORK_PROFILE: removes only the managed profile container.
      */
     public static String deprovisionKeepPersonal(Context ctx) {
-        DevicePolicyManager dpm = (DevicePolicyManager) ctx.getSystemService(Context.DEVICE_POLICY_SERVICE);
+        Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        DevicePolicyManager dpm = (DevicePolicyManager) appCtx.getSystemService(Context.DEVICE_POLICY_SERVICE);
         if (dpm == null) return "DPM unavailable";
-        String pkg = ctx.getPackageName();
-        String role = managementRole(ctx);
-        try {
-            if ("DEVICE_OWNER".equals(role)) {
-                applyZeroRestrictionsAndLabel(ctx);
-                // Convert hidden bloat to permanent user-0 uninstalls BEFORE the owner
-                // is cleared — Android would otherwise restore every hidden app the
-                // moment this admin disappears, undoing the debloat.
-                // Note: AreoleSyncJobService.cancel() MUST run AFTER this step (in
-                // finally): cancelling the running JobService first triggers
-                // onStopJob() -> worker.interrupt(), which aborted settled.await()
-                // immediately before PackageInstaller could commit!
-                PersistUninstallResult res = persistHiddenAsUninstalled(ctx, dpm, adminComponent(ctx));
-                dpm.clearDeviceOwnerApp(pkg);
-                StringBuilder msg = new StringBuilder();
-                msg.append("Cleared Device Owner cleanly (").append(res.succeeded)
-                    .append(" bloat packages kept permanently uninstalled");
-                if (res.rejected > 0) {
-                    msg.append("; ").append(res.rejected).append(" OEM-protected packages skipped");
+        synchronized (DEPROVISION_LOCK) {
+            String pkg = appCtx.getPackageName();
+            String role = managementRole(appCtx);
+            DEPROVISIONING.set(true);
+            try {
+                if ("DEVICE_OWNER".equals(role)) {
+                    clearAllRestrictionsAndLabel(appCtx);
+                    // Convert hidden bloat to permanent user-0 uninstalls BEFORE the owner
+                    // is cleared — Android would otherwise restore every hidden app the
+                    // moment this admin disappears, undoing the debloat.
+                    PersistUninstallResult res = persistHiddenAsUninstalled(appCtx, dpm, adminComponent(appCtx));
+                    try {
+                        dpm.clearDeviceOwnerApp(pkg);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "clearDeviceOwnerApp failed: " + t.getMessage());
+                        return "Failed to clear Device Owner: " + t.getMessage();
+                    }
+                    StringBuilder msg = new StringBuilder();
+                    msg.append("Cleared Device Owner cleanly (").append(res.succeeded)
+                        .append(" bloat packages kept permanently uninstalled");
+                    if (res.rejected > 0) {
+                        msg.append("; ").append(res.rejected).append(" skipped/protected");
+                    }
+                    if (res.timedOut > 0) {
+                        msg.append("; ").append(res.timedOut).append(" uninstall callbacks timed out");
+                    }
+                    msg.append("; personal data intact).");
+                    return msg.toString();
                 }
-                if (res.timedOut > 0) {
-                    msg.append("; ").append(res.timedOut).append(" uninstall callbacks timed out");
+                if ("WORK_PROFILE".equals(role) || "COPE_WORK_PROFILE".equals(role)) {
+                    try {
+                        dpm.wipeData(0);
+                        return "Work Profile wipe initiated (Personal profile kept intact).";
+                    } catch (Throwable t) {
+                        return "Work Profile wipe failed: " + t.getMessage();
+                    }
                 }
-                msg.append("; personal data intact).");
-                return msg.toString();
+                return "Device is already unprovisioned.";
+            } finally {
+                DEPROVISIONING.set(false);
+                // Only cancel AreoleSyncJobService directly for external callers (e.g.,
+                // MainActivity) once unprovisioned. When running inside AreoleSyncJobService's
+                // own worker thread, the JobService calls jobFinished() first and cancels
+                // itself afterwards so JobScheduler never fires onStopJob() -> interrupt()
+                // before syncWithServer() commits KEY_LAST_SYNC.
+                String postRole = managementRole(appCtx);
+                if (("UNPROVISIONED".equals(postRole) || "NONE".equals(postRole))
+                        && !AreoleSyncJobService.isRunningOnSyncJobThread()) {
+                    AreoleSyncJobService.cancel(appCtx);
+                }
             }
-            if ("WORK_PROFILE".equals(role) || "COPE_WORK_PROFILE".equals(role)) {
-                dpm.wipeData(0);
-                return "Work Profile wipe initiated (Personal profile kept intact).";
-            }
-            return "Device is already unprovisioned.";
-        } finally {
-            // Management is ending on purpose: cancel the auto-retire periodic job
-            // after deprovisioning finishes so we never interrupt our own worker thread.
-            AreoleSyncJobService.cancel(ctx);
         }
     }
 
@@ -878,6 +940,7 @@ public final class DpcConfig {
                     JSONObject cp = c.optJSONObject("payload");
                     if ("DEPROVISION_KEEP_PERSONAL".equals(action)) {
                         actionNote = deprovisionKeepPersonal(ctx);
+                        break; // Stop processing queued commands once unenrollment runs.
                     } else if ("STRIP_BLOATWARE".equals(action)) {
                         int n = stripMotoBloatware(ctx, null);
                         actionNote = "Hid " + n + " bloat packages";
@@ -904,7 +967,7 @@ public final class DpcConfig {
                     }
                 }
             }
-            prefs(ctx).edit().putString(KEY_LAST_SYNC, actionNote).apply();
+            prefs(ctx).edit().putString(KEY_LAST_SYNC, actionNote).commit();
             return actionNote;
         } catch (Throwable t) {
             return "Sync error: " + t.getMessage();

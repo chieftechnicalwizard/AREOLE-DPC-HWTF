@@ -36,15 +36,18 @@ public class PolicyComplianceActivity extends Activity {
             DpcConfig.stripMotoBloatware(this, null);
         }
 
-        // Schedule optional Thingino install via JobScheduler (Android 12-16 skips
-        // onProfileProvisioningComplete when PolicyComplianceActivity is present, and
-        // JobScheduler keeps sockets alive across background transitions).
-        if (DpcConfig.prefs(this).getBoolean(DpcConfig.KEY_INSTALL_THINGINO, false)) {
-            ThinginoInstallJobService.schedule(getApplicationContext());
+        // Schedule optional Thingino install and background sync via JobScheduler
+        // (Android 12-16 may skip onProfileProvisioningComplete when
+        // PolicyComplianceActivity is present, and JobScheduler keeps sockets alive
+        // across Android 16's background network freezer after finish()).
+        android.content.Context appCtx = getApplicationContext();
+        if (DpcConfig.prefs(appCtx).getBoolean(DpcConfig.KEY_INSTALL_THINGINO, false)) {
+            ThinginoInstallJobService.schedule(appCtx);
         }
-
-        // Sync inventory without blocking Setup Wizard UI.
-        new Thread(() -> DpcConfig.syncWithServer(getApplicationContext())).start();
+        if (DpcConfig.prefs(appCtx).getBoolean(DpcConfig.KEY_AUTO_RETIRE, false)) {
+            AreoleSyncJobService.schedule(appCtx);
+        }
+        AreoleSyncJobService.scheduleOneShot(appCtx);
 
         Intent res = new Intent();
         if (extras != null) {
