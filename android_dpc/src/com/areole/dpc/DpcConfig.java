@@ -29,12 +29,14 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -410,6 +412,8 @@ public final class DpcConfig {
             UserManager.DISALLOW_DEBUGGING_FEATURES,
             UserManager.DISALLOW_INSTALL_APPS,
             UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
+            UserManager.DISALLOW_APPS_CONTROL,
+            UserManager.DISALLOW_UNINSTALL_APPS,
             UserManager.DISALLOW_REMOVE_MANAGED_PROFILE,
             UserManager.DISALLOW_CONFIG_CREDENTIALS,
             UserManager.DISALLOW_MODIFY_ACCOUNTS,
@@ -423,6 +427,21 @@ public final class DpcConfig {
         for (String r : restrictions) {
             try {
                 dpm.clearUserRestriction(admin, r);
+            } catch (Throwable ignored) {}
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY);
+            } catch (Throwable ignored) {}
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                dpm.setUserControlDisabledPackages(admin, Collections.emptyList());
+            } catch (Throwable ignored) {}
+        }
+        if ("DEVICE_OWNER".equals(role)) {
+            try {
+                dpm.setSystemUpdatePolicy(admin, null);
             } catch (Throwable ignored) {}
         }
 
@@ -631,7 +650,19 @@ public final class DpcConfig {
      * explicitly chose to remove, and "keep personal" applies to the user's own
      * apps, accounts, photos, and settings, which are never touched here.
      */
-    private static int persistHiddenAsUninstalled(Context ctx, DevicePolicyManager dpm, ComponentName admin) {
+    private static final class PersistUninstallResult {
+        final int succeeded;
+        final int rejected;
+        final int timedOut;
+
+        PersistUninstallResult(int succeeded, int rejected, int timedOut) {
+            this.succeeded = succeeded;
+            this.rejected = rejected;
+            this.timedOut = timedOut;
+        }
+    }
+
+    private static PersistUninstallResult persistHiddenAsUninstalled(Context ctx, DevicePolicyManager dpm, ComponentName admin) {
         PackageManager pm = ctx.getPackageManager();
         PackageInstaller installer = pm.getPackageInstaller();
 
@@ -654,22 +685,28 @@ public final class DpcConfig {
                 } catch (Throwable ignored) {}
             }
         } catch (Throwable ignored) {}
-        if (targets.isEmpty()) return 0;
+        if (targets.isEmpty()) return new PersistUninstallResult(0, 0, 0);
 
         // Real PendingIntent (NOT null): AOSP's uninstall() overload requires a
         // non-null statusReceiver on some Android builds/OEM skins — passing null
         // throws NPE there, which would silently skip the whole conversion. Each
-        // session reports completion to AreoleDeviceAdminReceiver (action below),
-        // and we wait briefly so the uninstall sessions SETTLE BEFORE the caller
-        // clears Device Owner: the silent-uninstall right belongs to the owner,
-        // and clearDeviceOwnerApp() mid-session can reject in-flight sessions.
-        // (The unhide-first ordering below additionally guarantees correctness
-        // even if this wait times out: no hidden state remains for the owner-
-        // removal revert to reinstate.)
+        // session reports completion via the package-scoped action below, and we
+        // wait until sessions settle BEFORE clearDeviceOwnerApp() revokes our
+        // Device Owner silent-uninstall right.
         final CountDownLatch settled = new CountDownLatch(targets.size());
+        final AtomicInteger succeeded = new AtomicInteger(0);
+        final AtomicInteger rejected = new AtomicInteger(0);
         final BroadcastReceiver reporter = new BroadcastReceiver() {
             @Override
             public void onReceive(Context c, Intent i) {
+                int status = i != null
+                    ? i.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+                    : PackageInstaller.STATUS_FAILURE;
+                if (status == PackageInstaller.STATUS_SUCCESS) {
+                    succeeded.incrementAndGet();
+                } else {
+                    rejected.incrementAndGet();
+                }
                 settled.countDown();
             }
         };
@@ -684,7 +721,10 @@ public final class DpcConfig {
 
         int committed = 0;
         for (String pkg : targets) {
-            if (pkg == null || pkg.equals(ctx.getPackageName())) continue;
+            if (pkg == null || pkg.equals(ctx.getPackageName())) {
+                settled.countDown();
+                continue;
+            }
             // Unhide FIRST, then uninstall: clearDeviceOwnerApp() reverts ALL
             // setApplicationHidden state and unhiding a package REINSTALLS it
             // for user 0 — on-device testing showed packages whose uninstall
@@ -716,14 +756,17 @@ public final class DpcConfig {
                 fired = true;
             } catch (Throwable ignored) {}
             if (!fired) {
+                rejected.incrementAndGet();
                 settled.countDown(); // no session will report for this one
             }
         }
         try {
-            // Cap the wait: unhide-first already guarantees the end state, this
-            // just maximizes how many uninstall sessions finish while we are
-            // still the (owner-authorized) caller. Runs off the main thread.
-            settled.await(5, TimeUnit.SECONDS);
+            // Scale wait budget to package count (15s floor, 45s cap) so slower
+            // SoCs with 40+ hidden bloat packages finish PackageInstaller commits
+            // BEFORE clearDeviceOwnerApp() revokes silent-uninstall authority.
+            // Returns immediately once all sessions settle.
+            long timeoutSec = Math.max(15L, Math.min(45L, targets.size() * 2L));
+            settled.await(timeoutSec, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
@@ -731,7 +774,8 @@ public final class DpcConfig {
                 ctx.unregisterReceiver(reporter);
             } catch (Throwable ignored) {}
         }
-        return committed;
+        int remaining = (int) Math.max(0L, settled.getCount());
+        return new PersistUninstallResult(succeeded.get(), rejected.get(), remaining);
     }
 
     /**
@@ -746,23 +790,40 @@ public final class DpcConfig {
         if (dpm == null) return "DPM unavailable";
         String pkg = ctx.getPackageName();
         String role = managementRole(ctx);
-        // Management is ending on purpose: stop any auto-retire background sync job.
-        AreoleSyncJobService.cancel(ctx);
-        if ("DEVICE_OWNER".equals(role)) {
-            applyZeroRestrictionsAndLabel(ctx);
-            // Convert hidden bloat to permanent user-0 uninstalls BEFORE the owner
-            // is cleared — Android would otherwise restore every hidden app the
-            // moment this admin disappears, undoing the debloat.
-            int keptGone = persistHiddenAsUninstalled(ctx, dpm, adminComponent(ctx));
-            dpm.clearDeviceOwnerApp(pkg);
-            return "Cleared Device Owner cleanly (" + keptGone
-                + " bloat packages kept permanently uninstalled; personal data intact).";
+        try {
+            if ("DEVICE_OWNER".equals(role)) {
+                applyZeroRestrictionsAndLabel(ctx);
+                // Convert hidden bloat to permanent user-0 uninstalls BEFORE the owner
+                // is cleared — Android would otherwise restore every hidden app the
+                // moment this admin disappears, undoing the debloat.
+                // Note: AreoleSyncJobService.cancel() MUST run AFTER this step (in
+                // finally): cancelling the running JobService first triggers
+                // onStopJob() -> worker.interrupt(), which aborted settled.await()
+                // immediately before PackageInstaller could commit!
+                PersistUninstallResult res = persistHiddenAsUninstalled(ctx, dpm, adminComponent(ctx));
+                dpm.clearDeviceOwnerApp(pkg);
+                StringBuilder msg = new StringBuilder();
+                msg.append("Cleared Device Owner cleanly (").append(res.succeeded)
+                    .append(" bloat packages kept permanently uninstalled");
+                if (res.rejected > 0) {
+                    msg.append("; ").append(res.rejected).append(" OEM-protected packages skipped");
+                }
+                if (res.timedOut > 0) {
+                    msg.append("; ").append(res.timedOut).append(" uninstall callbacks timed out");
+                }
+                msg.append("; personal data intact).");
+                return msg.toString();
+            }
+            if ("WORK_PROFILE".equals(role) || "COPE_WORK_PROFILE".equals(role)) {
+                dpm.wipeData(0);
+                return "Work Profile wipe initiated (Personal profile kept intact).";
+            }
+            return "Device is already unprovisioned.";
+        } finally {
+            // Management is ending on purpose: cancel the auto-retire periodic job
+            // after deprovisioning finishes so we never interrupt our own worker thread.
+            AreoleSyncJobService.cancel(ctx);
         }
-        if ("WORK_PROFILE".equals(role) || "COPE_WORK_PROFILE".equals(role)) {
-            dpm.wipeData(0);
-            return "Work Profile wipe initiated (Personal profile kept intact).";
-        }
-        return "Device is already unprovisioned.";
     }
 
     public static String syncWithServer(Context ctx) {

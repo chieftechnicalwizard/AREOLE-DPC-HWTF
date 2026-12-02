@@ -55,7 +55,9 @@ public final class AreoleSyncJobService extends JobService {
         if (worker != null) {
             worker.interrupt();
         }
-        return true; // let the scheduler retry on the next period
+        // Do not ask JobScheduler to reschedule after deliberate unenrollment.
+        String role = DpcConfig.managementRole(getApplicationContext());
+        return !"UNPROVISIONED".equals(role) && !"NONE".equals(role);
     }
 
     /**
