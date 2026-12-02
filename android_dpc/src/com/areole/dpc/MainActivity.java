@@ -20,6 +20,7 @@ import android.widget.Toast;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * MainActivity — On-Device Owner Console & Non-Destructive Unenrollment UI
@@ -35,6 +36,8 @@ public class MainActivity extends Activity {
     private TextView statusView;
     private EditText serverInput;
     private EditText userInput;
+    private Button deprovisionBtn;
+    private final AtomicBoolean deprovisionInFlight = new AtomicBoolean(false);
     private ScheduledExecutorService poller;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
@@ -90,7 +93,7 @@ public class MainActivity extends Activity {
                 .putString(DpcConfig.KEY_SERVER_URL, serverInput.getText().toString().trim())
                 .putString(DpcConfig.KEY_USERNAME, userInput.getText().toString().trim())
                 .apply();
-            DpcConfig.applyZeroRestrictionsAndLabel(this);
+            DpcConfig.clearAllRestrictionsAndLabel(this);
             runAsyncSync();
         }));
 
@@ -159,7 +162,8 @@ public class MainActivity extends Activity {
         }));
 
         // Calls clearDeviceOwnerApp() on Device Owner or wipeData(0) inside Work Profile only
-        root.addView(makeBtn("Deprovision & Remove Controller (Keep Personal)", "#DC2626", v -> confirmDeprovision()));
+        deprovisionBtn = makeBtn("Deprovision & Remove Controller (Keep Personal)", "#DC2626", v -> confirmDeprovision());
+        root.addView(deprovisionBtn);
 
         setContentView(scroll);
         refreshStatus();
@@ -180,6 +184,10 @@ public class MainActivity extends Activity {
     }
 
     private void confirmDeprovision() {
+        if (deprovisionInFlight.get() || DpcConfig.isDeprovisioningInProgress()) {
+            Toast.makeText(this, "Deprovisioning already in progress...", Toast.LENGTH_SHORT).show();
+            return;
+        }
         String role = DpcConfig.managementRole(this);
         String msg = "WORK_PROFILE".equals(role) || "COPE_WORK_PROFILE".equals(role)
             ? "Deletes this Work Profile only. Personal profile and files remain untouched."
@@ -188,16 +196,32 @@ public class MainActivity extends Activity {
             .setTitle("Deprovision Device?")
             .setMessage(msg)
             .setPositiveButton("Deprovision", (d, w) -> {
-                // Run on a worker thread: deprovisioning now converts hidden
-                // bloat to user-0 uninstalls and waits (up to a few seconds)
-                // for the PackageInstaller sessions to settle before clearing
-                // Device Owner — too much work for the main thread.
+                if (!deprovisionInFlight.compareAndSet(false, true)) {
+                    return;
+                }
+                if (deprovisionBtn != null) {
+                    deprovisionBtn.setEnabled(false);
+                    deprovisionBtn.setText("Deprovisioning (waiting for uninstalls)...");
+                }
+                // Run on a worker thread: deprovisioning converts hidden bloat to
+                // user-0 uninstalls and waits for PackageInstaller sessions to
+                // settle before clearing Device Owner — too much work for UI thread.
+                final android.content.Context appCtx = getApplicationContext();
                 new Thread(() -> {
-                    final String out = DpcConfig.deprovisionKeepPersonal(getApplicationContext());
-                    mainHandler.post(() -> {
-                        Toast.makeText(this, out, Toast.LENGTH_LONG).show();
-                        refreshStatus();
-                    });
+                    String out = "Deprovisioning failed unexpectedly";
+                    try {
+                        out = DpcConfig.deprovisionKeepPersonal(appCtx);
+                    } finally {
+                        final String finalOut = out;
+                        mainHandler.post(() -> {
+                            deprovisionInFlight.set(false);
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            refreshStatus();
+                            Toast.makeText(MainActivity.this, finalOut, Toast.LENGTH_LONG).show();
+                        });
+                    }
                 }, "areole-deprovision").start();
             })
             .setNegativeButton("Cancel", null)
@@ -205,11 +229,15 @@ public class MainActivity extends Activity {
     }
 
     private void runAsyncSync() {
+        final android.content.Context appCtx = getApplicationContext();
         new Thread(() -> {
-            String msg = DpcConfig.syncWithServer(getApplicationContext());
+            String msg = DpcConfig.syncWithServer(appCtx);
             mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
                 refreshStatus();
-                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
             });
         }).start();
     }
@@ -230,23 +258,42 @@ public class MainActivity extends Activity {
             "Server: " + srv + "\n" +
             "Last Sync: " + sync
         );
+        if (deprovisionBtn != null) {
+            boolean busy = deprovisionInFlight.get() || DpcConfig.isDeprovisioningInProgress();
+            deprovisionBtn.setEnabled(!busy);
+            deprovisionBtn.setText(busy
+                ? "Deprovisioning (waiting for uninstalls)..."
+                : "Deprovision & Remove Controller (Keep Personal)");
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         refreshStatus();
-        // Second chance for auto-retire background sync: if scheduling was skipped
-        // or failed during provisioning-complete (AreoleSyncJobService.schedule is
-        // failure-tolerant), re-assert it whenever the user opens the app.
-        if (DpcConfig.prefs(this).getBoolean(DpcConfig.KEY_AUTO_RETIRE, false)) {
+        // Second chance for auto-retire background sync: only while still managed
+        // (never re-schedule after deliberate unenrollment).
+        String role = DpcConfig.managementRole(this);
+        if (!"UNPROVISIONED".equals(role) && !"NONE".equals(role)
+                && !DpcConfig.isWipeRequested()
+                && DpcConfig.prefs(this).getBoolean(DpcConfig.KEY_AUTO_RETIRE, false)) {
             AreoleSyncJobService.schedule(this);
         }
         if (poller == null || poller.isShutdown()) {
             poller = Executors.newSingleThreadScheduledExecutor();
+            final android.content.Context appCtx = getApplicationContext();
             poller.scheduleWithFixedDelay(() -> {
-                DpcConfig.syncWithServer(getApplicationContext());
-                mainHandler.post(this::refreshStatus);
+                String currentRole = DpcConfig.managementRole(appCtx);
+                if (!"UNPROVISIONED".equals(currentRole) && !"NONE".equals(currentRole)
+                        && !DpcConfig.isDeprovisioningInProgress()
+                        && !DpcConfig.isWipeRequested()) {
+                    DpcConfig.syncWithServer(appCtx);
+                }
+                mainHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        refreshStatus();
+                    }
+                });
             }, 2, 15, TimeUnit.SECONDS);
         }
     }

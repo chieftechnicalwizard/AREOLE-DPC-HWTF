@@ -1,11 +1,11 @@
 # ==============================================================================
-# compose.yaml — Local Container Stack for AREOLE-DPC-HWTF (v1.0.3)
+# compose.yaml — Local Container Stack for AREOLE-DPC-HWTF (v1.1.1)
 #
 # Quick Start:
 #   docker compose up -d --build
 #   docker compose logs -f
 #
-# Upgrading an existing persistent volume to v1.0.3:
+# Upgrading an existing persistent volume to v1.1.1:
 #   docker compose up -d --build
 #   docker exec areole-dpc-hwtf /app/build_dpc.sh   # refreshes APK under same key
 #   (Includes 5-minute screen timeout & Night Light defaults, Android 16

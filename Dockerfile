@@ -1,12 +1,19 @@
 # ==============================================================================
-# Dockerfile — Self-Hosted Container Image for AREOLE-DPC-HWTF (v1.1.0)
+# Dockerfile — Self-Hosted Container Image for AREOLE-DPC-HWTF (v1.1.1)
 # ==============================================================================
-# v1.1.0 Public Multi-User Mode, Persistent Debloat & Android 16 Hardening:
+# v1.1.1 Deprovision Hardening, JobScheduler Sync & Android 16 Fixes:
+#   - Serializes `deprovisionKeepPersonal()` with a dedicated lock, scales the
+#     `PackageInstaller` settle window (`15s–45s`), authenticates uninstall
+#     callbacks with a per-run token, and fixes `AreoleSyncJobService` self-
+#     interruption & BroadcastReceiver `goAsync()` ANR hazards.
+#   - Clears `DISALLOW_APPS_CONTROL`, `DISALLOW_UNINSTALL_APPS`,
+#     `DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY`, `setUserControlDisabledPackages`,
+#     and `setSystemUpdatePolicy(null)` without re-muting personal notifications.
 #   - Opt-in public multi-user mode (`ENABLE_PUBLIC=1` / `--public`) with
 #     anonymous per-browser sessions, token-bound device isolation, rate limits,
 #     and automatic `DEPROVISION_KEEP_PERSONAL` session-expiry retirement
 #     (`AreoleSyncJobService`) — courtesy of @wltechblog (PR #2).
-#   - Persistent debloat across deprovisioning: `deprovisionKeepPersonal()` now
+#   - Persistent debloat across deprovisioning: `deprovisionKeepPersonal()`
 #     unhides hidden bloat packages and converts them into permanent user-0
 #     uninstalls before `clearDeviceOwnerApp()` so clean apps survive exit.
 #   - Single-flight `ThinginoInstallJobService` (`JobScheduler`) with pinned
@@ -16,7 +23,7 @@
 #     peek, and Motorola Android 16 `com.motorola.setup` OOBE crash fix.
 #   - When upgrading an existing persistent volume, run once with REBUILD_APK=1
 #     (or `docker exec areole-dpc-hwtf /app/build_dpc.sh`) to recompile
-#     areole-dpc.apk (v1.1.0) under your existing signing keystore.
+#     areole-dpc.apk (v1.1.1) under your existing signing keystore.
 #
 # Teaching Design Goals:
 #   1. Immutable code + zero baked secrets:
@@ -84,7 +91,7 @@ RUN CF_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "amd64") \
 # 4. Copy application source & create non-root runtime user + writable state dir
 #    (OCI version labels live here so future version bumps reuse the cached SDK layers.)
 LABEL org.opencontainers.image.title="AREOLE-DPC-HWTF" \
-      org.opencontainers.image.version="1.1.0" \
+      org.opencontainers.image.version="1.1.1" \
       org.opencontainers.image.source="https://github.com/chieftechnicalwizard/AREOLE-DPC-HWTF" \
       org.opencontainers.image.url="https://github.com/chieftechnicalwizard/AREOLE-DPC-HWTF" \
       org.opencontainers.image.licenses="Apache-2.0" \

@@ -16,9 +16,10 @@ import android.os.PersistableBundle;
  *   3. onReceive(BOOT_COMPLETED): fires after every phone reboot so we keep
  *      UserManager restrictions cleared and resume polling our self-hosted console.
  *
- * Notice how we use goAsync() in onProfileProvisioningComplete() and onReceive()
- * so background network sync + optional APK installation run safely off the main
- * thread without triggering an Android BroadcastReceiver ANR timeout.
+ * Notice how we offload server sync and optional APK installation to JobScheduler
+ * (AreoleSyncJobService / ThinginoInstallJobService) rather than holding a
+ * BroadcastReceiver goAsync() PendingResult across network I/O or multi-second
+ * PackageInstaller deprovision waits, avoiding Android BroadcastQueue ANR kills.
  */
 public class AreoleDeviceAdminReceiver extends DeviceAdminReceiver {
 
@@ -52,54 +53,47 @@ public class AreoleDeviceAdminReceiver extends DeviceAdminReceiver {
         // periodic background check-in so the server's eventual automatic
         // DEPROVISION_KEEP_PERSONAL reaches this phone even if the app is
         // never opened again. Self-hosted enrollments skip this entirely.
-        if (DpcConfig.prefs(context).getBoolean(DpcConfig.KEY_AUTO_RETIRE, false)) {
-            AreoleSyncJobService.schedule(context);
+        Context appCtx = context.getApplicationContext();
+        if (DpcConfig.prefs(appCtx).getBoolean(DpcConfig.KEY_AUTO_RETIRE, false)) {
+            AreoleSyncJobService.schedule(appCtx);
         }
 
-        // Perform initial check-in on a worker thread. The goAsync() broadcast
-        // window is only ~10 seconds before Android ANR-kills the process — which
-        // during provisioning aborts Setup Wizard finalization and bounces the
-        // user back to the QR scan screen. So the server sync finishes the
-        // broadcast first, and the optional Thingino download (a 25 MB APK with a
-        // 120-second read timeout) runs strictly AFTER pr.finish(), outside that
-        // window; if the process dies mid-download the user can install Thingino
-        // later from the app itself.
-        final PendingResult pr = goAsync();
-        new Thread(() -> {
-            try {
-                DpcConfig.syncWithServer(context.getApplicationContext());
-            } finally {
-                if (pr != null) pr.finish();
-            }
-            if (DpcConfig.prefs(context).getBoolean(DpcConfig.KEY_INSTALL_THINGINO, false)) {
-                DpcConfig.installThinginoApk(context.getApplicationContext());
-            }
-        }).start();
+        // Offload initial server check-in and optional Thingino install to
+        // JobScheduler so ManagedProvisioning never hits the 10s BroadcastQueue
+        // ANR ceiling or Android 16's background socket freezer.
+        AreoleSyncJobService.scheduleOneShot(appCtx);
+        if (DpcConfig.prefs(appCtx).getBoolean(DpcConfig.KEY_INSTALL_THINGINO, false)) {
+            DpcConfig.installThinginoApk(appCtx);
+        }
     }
 
     @Override
     public void onEnabled(Context context, Intent intent) {
-        DpcConfig.applyZeroRestrictionsAndLabel(context);
+        DpcConfig.clearAllRestrictionsAndLabel(context);
     }
 
     @Override
     public void onReceive(Context context, Intent intent) {
         super.onReceive(context, intent);
         if (intent != null && Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) {
-            DpcConfig.applyZeroRestrictionsAndLabel(context);
+            Context appCtx = context.getApplicationContext();
+            String role = DpcConfig.managementRole(appCtx);
+            if ("UNPROVISIONED".equals(role) || "NONE".equals(role)) {
+                AreoleSyncJobService.cancel(appCtx);
+                return;
+            }
+            // Re-assert unrestricted flags without re-muting user-enabled notifications
+            // or blocking the boot receiver main thread on package enumeration.
+            DpcConfig.clearAllRestrictionsAndLabel(appCtx);
             // Re-assert the auto-retire background job after reboot (idempotent no-op
             // for self-hosted enrollments where the pref was never set).
-            if (DpcConfig.prefs(context).getBoolean(DpcConfig.KEY_AUTO_RETIRE, false)) {
-                AreoleSyncJobService.schedule(context);
+            if (DpcConfig.prefs(appCtx).getBoolean(DpcConfig.KEY_AUTO_RETIRE, false)) {
+                AreoleSyncJobService.schedule(appCtx);
             }
-            final PendingResult pr = goAsync();
-            new Thread(() -> {
-                try {
-                    DpcConfig.syncWithServer(context.getApplicationContext());
-                } finally {
-                    if (pr != null) pr.finish();
-                }
-            }).start();
+            // Run server check-in via JobScheduler so a queued DEPROVISION_KEEP_PERSONAL
+            // (which may wait up to 15-45s for PackageInstaller) can never trigger a
+            // BOOT_COMPLETED BroadcastQueue ANR kill.
+            AreoleSyncJobService.scheduleOneShot(appCtx);
         }
     }
 }
